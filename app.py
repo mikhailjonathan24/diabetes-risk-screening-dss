@@ -4,10 +4,11 @@ import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
 
-from sklearn.datasets import load_diabetes, load_iris
+from sklearn.datasets import load_diabetes, load_iris, make_blobs
 from sklearn.model_selection import train_test_split
 from sklearn.linear_model import LinearRegression
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.cluster import KMeans
 from sklearn.metrics import mean_squared_error, r2_score, accuracy_score, confusion_matrix
 
 # Konfigurasi Halaman
@@ -122,12 +123,44 @@ with tab2:
             st.success(f"Hasil Prediksi Spesies: **{iris.target_names[res].upper()}**")
 
 # ==========================================
-# TAB LAIN (Placeholder)
+# TAB 3: CLUSTERING
 # ==========================================
 with tab3:
-    st.header("3. Clustering")
-    st.info("Modul dalam tahap pengembangan.")
+    st.header("🎯 3. Clustering Data (K-Means)")
+    st.write("Modul ini mengelompokkan titik data secara otomatis tanpa label menggunakan algoritma K-Means.")
+    
+    col_cl1, col_cl2 = st.columns(2)
+    with col_cl1:
+        n_clusters = st.slider("Pilih Jumlah Cluster (k)", min_value=2, max_value=6, value=3, key="k_val")
+    with col_cl2:
+        n_samples = st.slider("Jumlah Sampel Data", min_value=100, max_value=500, value=300, step=50, key="sample_val")
+        
+    X_cluster, _ = make_blobs(n_samples=n_samples, centers=4, cluster_std=0.8, random_state=42)
+    df_cluster = pd.DataFrame(X_cluster, columns=["Fitur_X", "Fitur_Y"])
+    
+    st.subheader("Preview Data Sintetis")
+    st.dataframe(df_cluster.head(10))
+    
+    kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
+    labels = kmeans.fit_predict(X_cluster)
+    centroids = kmeans.cluster_centers_
+    
+    st.subheader("Evaluasi Clustering")
+    st.metric("Nilai Inertia (SSE)", f"{kmeans.inertia_:.2f}")
+    
+    st.subheader("Plot Visualisasi Cluster & Centroid")
+    fig3, ax3 = plt.subplots(figsize=(7, 4.5))
+    scatter = ax3.scatter(X_cluster[:, 0], X_cluster[:, 1], c=labels, cmap="viridis", alpha=0.7, edgecolors="k")
+    ax3.scatter(centroids[:, 0], centroids[:, 1], c="red", marker="X", s=200, label="Centroid (Pusat Cluster)")
+    ax3.set_xlabel("Fitur X")
+    ax3.set_ylabel("Fitur Y")
+    ax3.set_title(f"Pengelompokan Data dengan k = {n_clusters}")
+    ax3.legend()
+    st.pyplot(fig3)
 
+# ==========================================
+# TAB LAIN (Placeholder)
+# ==========================================
 with tab4:
     st.header("4. Tambah Data & Retraining")
     st.info("Modul dalam tahap pengembangan.")
