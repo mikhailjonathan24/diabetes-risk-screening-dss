@@ -3,6 +3,7 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
+from datetime import datetime
 
 from sklearn.datasets import load_diabetes, load_iris, make_blobs
 from sklearn.model_selection import train_test_split
@@ -259,8 +260,61 @@ with tab4:
         st.error("❌ Gagal terhubung ke MongoDB Atlas. Pastikan koneksi internet stabil.")
 
 # ==========================================
-# TAB 5: KOMENTAR PUBLIK (Placeholder)
+# TAB 5: KOMENTAR PUBLIK (MONGODB INTEGRATION)
 # ==========================================
 with tab5:
-    st.header("5. Komentar Publik")
-    st.info("Modul dalam tahap pengembangan.")
+    st.header("💬 5. Komentar & Ulasan Publik")
+    st.write("Berikan masukan, saran, atau komentar Anda mengenai Dashboard Machine Learning ini. Data akan tersimpan di MongoDB Atlas.")
+
+    client = get_mongo_client()
+
+    if client:
+        db = client["tas_ai_db"]
+        comments_col = db["komentar"]
+
+        # Form Input Komentar Baru
+        with st.form("form_komentar"):
+            st.subheader("Tulis Ulasan Anda")
+            col_k1, col_k2 = st.columns(2)
+            
+            with col_k1:
+                nama_pengirim = st.text_input("Nama Lengkap", placeholder="Masukkan nama Anda...")
+            with col_k2:
+                email_pengirim = st.text_input("Email (Opsional)", placeholder="contoh@email.com")
+                
+            rating = st.select_slider("Rating Kepuasan Dashboard", options=["⭐", "⭐⭐", "⭐⭐⭐", "⭐⭐⭐⭐", "⭐⭐⭐⭐⭐"], value="⭐⭐⭐⭐⭐")
+            pesan_komentar = st.text_area("Pesan Komentar / Masukan", placeholder="Tuliskan ulasan atau saran Anda di sini...", height=100)
+            
+            btn_kirim = st.form_submit_button("Kirim Ulasan")
+
+        if btn_kirim:
+            if nama_pengirim.strip() == "" or pesan_komentar.strip() == "":
+                st.warning("⚠️ Mohon lengkapi Nama dan Pesan Komentar sebelum mengirim!")
+            else:
+                doc_comment = {
+                    "nama": nama_pengirim,
+                    "email": email_pengirim,
+                    "rating": rating,
+                    "pesan": pesan_komentar,
+                    "waktu": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                }
+                comments_col.insert_one(doc_comment)
+                st.success("🎉 Terima kasih! Ulasan Anda telah berhasil tersimpan.")
+
+        # Tampilkan Daftar Komentar Publik
+        st.divider()
+        st.subheader("📋 Ulasan Pengguna Terbaru")
+        
+        list_komentar = list(comments_col.find({}, {"_id": 0}).sort("waktu", -1))
+        
+        if list_komentar:
+            st.write(f"Total Ulasan Masuk: **{len(list_komentar)}**")
+            for item in list_komentar:
+                with st.chat_message("user"):
+                    st.write(f"**{item.get('nama', 'Anonim')}** {item.get('rating', '')} — *{item.get('waktu', '')}*")
+                    st.write(f"{item.get('pesan', '')}")
+        else:
+            st.info("Belum ada ulasan publik. Jadilah yang pertama memberikan komentar!")
+
+    else:
+        st.error("❌ Gagal terhubung ke MongoDB Atlas.")
