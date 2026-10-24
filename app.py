@@ -10,6 +10,26 @@ from sklearn.linear_model import LinearRegression
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.cluster import KMeans
 from sklearn.metrics import mean_squared_error, r2_score, accuracy_score, confusion_matrix
+from pymongo import MongoClient
+
+# --- BYPASS DNS KHUSUS STREAMLIT ---
+import dns.resolver
+dns.resolver.default_resolver = dns.resolver.Resolver(configure=False)
+dns.resolver.default_resolver.nameservers = ['8.8.8.8', '1.1.1.1']
+# ---------------------------------------------------------------------
+
+# Connection String MongoDB Atlas
+MONGO_URI = "mongodb+srv://672023242_db_user:ViXPGHDjqMupdWsr@cluster0.s2wbiir.mongodb.net/?retryWrites=true&w=majority"
+
+@st.cache_resource
+def get_mongo_client():
+    try:
+        client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
+        client.admin.command('ping')
+        return client
+    except Exception as e:
+        st.error(f"⚠️ Detail Error Koneksi: {e}")
+        return None
 
 # Konfigurasi Halaman
 st.set_page_config(page_title="TAS AI - Streamlit & MongoDB", layout="wide")
@@ -159,12 +179,88 @@ with tab3:
     st.pyplot(fig3)
 
 # ==========================================
-# TAB LAIN (Placeholder)
+# TAB 4: TAMBAH DATA & RETRAINING (MONGODB)
 # ==========================================
 with tab4:
-    st.header("4. Tambah Data & Retraining")
-    st.info("Modul dalam tahap pengembangan.")
+    st.header("📥 4. Tambah Data & Retrain Model (MongoDB Integration)")
+    st.write("Masukkan sampel data Bunga Iris baru untuk disimpan ke MongoDB Atlas dan melatih ulang model secara otomatis.")
 
+    # 1. Form Input Data Baru
+    with st.form("form_tambah_data"):
+        st.subheader("Form Input Sampel Baru")
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            sepal_length = st.number_input("Sepal Length (cm)", min_value=0.1, max_value=10.0, value=5.1, step=0.1)
+            sepal_width = st.number_input("Sepal Width (cm)", min_value=0.1, max_value=10.0, value=3.5, step=0.1)
+        
+        with col2:
+            petal_length = st.number_input("Petal Length (cm)", min_value=0.1, max_value=10.0, value=1.4, step=0.1)
+            petal_width = st.number_input("Petal Width (cm)", min_value=0.1, max_value=10.0, value=0.2, step=0.1)
+        
+        target_species = st.selectbox("Spesies Target", options=[0, 1, 2], format_func=lambda x: ["Setosa", "Versicolor", "Virginica"][x])
+        
+        btn_submit = st.form_submit_button("Simpan ke MongoDB & Retrain Model")
+
+    # 2. Proses Simpan & Retrain
+    client = get_mongo_client()
+    
+    if client:
+        db = client["tas_ai_db"]
+        collection = db["iris_custom"]
+
+        if btn_submit:
+            new_doc = {
+                "sepal_length": sepal_length,
+                "sepal_width": sepal_width,
+                "petal_length": petal_length,
+                "petal_width": petal_width,
+                "target": int(target_species)
+            }
+            collection.insert_one(new_doc)
+            st.success("✅ Data baru berhasil disimpan ke MongoDB Atlas!")
+
+        # 3. Ambil Data Bawaan + Data Tambahan dari MongoDB
+        iris_data = load_iris()
+        df_base = pd.DataFrame(iris_data.data, columns=['sepal_length', 'sepal_width', 'petal_length', 'petal_width'])
+        df_base['target'] = iris_data.target
+
+        # Load data tambahan dari database MongoDB
+        custom_data = list(collection.find({}, {"_id": 0}))
+        if custom_data:
+            df_custom = pd.DataFrame(custom_data)
+            df_full = pd.concat([df_base, df_custom], ignore_index=True)
+        else:
+            df_full = df_base.copy()
+
+        # 4. Ringkasan Status Dataset
+        st.divider()
+        st.subheader("📊 Status Dataset & Retraining")
+        st.write(f"- Jumlah Data Original (Scikit-Learn): **150**")
+        st.write(f"- Jumlah Data Tambahan di MongoDB: **{len(custom_data)}**")
+        st.write(f"- Total Dataset Latih Saat Ini: **{len(df_full)}**")
+
+        # 5. Process Retraining Model
+        X_retrain = df_full[['sepal_length', 'sepal_width', 'petal_length', 'petal_width']]
+        y_retrain = df_full['target']
+        
+        X_train_rt, X_test_rt, y_train_rt, y_test_rt = train_test_split(X_retrain, y_retrain, test_size=0.2, random_state=42)
+        model_retrain = RandomForestClassifier(n_estimators=50, random_state=42)
+        model_retrain.fit(X_train_rt, y_train_rt)
+        
+        acc_retrain = accuracy_score(y_test_rt, model_retrain.predict(X_test_rt))
+        st.metric(label="Akurasi Model Setelah Retrain", value=f"{acc_retrain * 100:.2f}%")
+        
+        if custom_data:
+            st.subheader("📋 Sampel Data Tambahan dari MongoDB")
+            st.dataframe(pd.DataFrame(custom_data).tail(5), use_container_width=True)
+
+    else:
+        st.error("❌ Gagal terhubung ke MongoDB Atlas. Pastikan koneksi internet stabil.")
+
+# ==========================================
+# TAB 5: KOMENTAR PUBLIK (Placeholder)
+# ==========================================
 with tab5:
     st.header("5. Komentar Publik")
     st.info("Modul dalam tahap pengembangan.")
