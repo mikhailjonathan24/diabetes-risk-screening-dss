@@ -326,11 +326,11 @@ st.markdown(
 mongo_client = get_mongo_client()
 
 menu_options = [
-    "📈 1. Regresi Linear",
-    "🌺 2. Klasifikasi",
-    "🎯 3. Clustering",
-    "📥 4. Tambah Data & Retraining",
-    "💬 5. Komentar Publik",
+    "1. Regresi Linear",
+    "2. Klasifikasi",
+    "3. Clustering",
+    "4. Tambah Data & Retraining",
+    "5. Komentar Publik",
 ]
 
 with st.sidebar:
