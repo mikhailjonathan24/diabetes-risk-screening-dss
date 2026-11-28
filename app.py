@@ -48,14 +48,35 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-        /* Nonaktifkan scroll vertikal pada halaman utama */
-        html,
-        body,
-        [data-testid="stAppViewContainer"],
-        [data-testid="stMain"] {
-            height: 100vh !important;
-            max-height: 100vh !important;
-            overflow: hidden !important;
+        /* Nonaktifkan scroll vertikal hanya pada layar desktop */
+        @media (min-width: 992px) {
+            html,
+            body,
+            [data-testid="stAppViewContainer"],
+            [data-testid="stMain"] {
+                height: 100vh !important;
+                max-height: 100vh !important;
+                overflow: hidden !important;
+            }
+        }
+
+        /* Aktifkan scroll vertikal yang nyaman pada tampilan HP / tablet */
+        @media (max-width: 991px) {
+            html,
+            body,
+            [data-testid="stAppViewContainer"],
+            [data-testid="stMain"] {
+                height: auto !important;
+                max-height: none !important;
+                overflow-y: auto !important;
+                overflow-x: hidden !important;
+                -webkit-overflow-scrolling: touch;
+            }
+            .block-container {
+                padding-bottom: 2.5rem !important;
+                padding-left: 1rem !important;
+                padding-right: 1rem !important;
+            }
         }
 
         [data-testid="stHeader"] {
@@ -63,7 +84,7 @@ st.markdown(
             height: 2.2rem;
         }
 
-        /* Layout container utama dibuat ringkas agar muat 1 layar */
+        /* Layout container utama dibuat ringkas agar muat 1 layar di desktop */
         .block-container {
             padding-top: 1.9rem;
             padding-bottom: 0.5rem;
