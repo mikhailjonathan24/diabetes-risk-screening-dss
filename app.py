@@ -1,4 +1,5 @@
 import html
+import os
 from datetime import datetime
 
 import numpy as np
@@ -7,43 +8,201 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 from pymongo import MongoClient
-from sklearn.cluster import KMeans
-from sklearn.datasets import load_diabetes, load_iris, make_blobs
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.linear_model import LinearRegression
-from sklearn.metrics import accuracy_score, confusion_matrix, mean_squared_error, r2_score
+from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    accuracy_score,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+    roc_curve,
+)
 from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 # --- BYPASS DNS KHUSUS STREAMLIT ---
 import dns.resolver
 dns.resolver.default_resolver = dns.resolver.Resolver(configure=False)
-dns.resolver.default_resolver.nameservers = ['8.8.8.8', '1.1.1.1']
+dns.resolver.default_resolver.nameservers = ["8.8.8.8", "1.1.1.1"]
+dns.resolver.default_resolver.timeout = 2.0
+dns.resolver.default_resolver.lifetime = 3.0
 # ---------------------------------------------------------------------
 
-# Connection String MongoDB Atlas
-MONGO_URI = "mongodb+srv://672023242_db_user:ViXPGHDjqMupdWsr@cluster0.s2wbiir.mongodb.net/?retryWrites=true&w=majority"
+CLINICAL_ZERO_COLS = ["Glucose", "BloodPressure", "SkinThickness", "Insulin", "BMI"]
+DB_NAME = "tas_ai_db"
+
+
+def get_mongo_uri():
+    """Membaca MONGO_URI dari st.secrets atau environment variable secara aman."""
+    try:
+        uri = st.secrets.get("MONGO_URI", os.getenv("MONGO_URI", ""))
+    except Exception:
+        uri = os.getenv("MONGO_URI", "")
+    return str(uri).strip()
+
 
 @st.cache_resource
 def get_mongo_client():
-    try:
-        client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
-        client.admin.command('ping')
-        return client
-    except Exception as e:
-        st.error(f"⚠️ Detail Error Koneksi: {e}")
+    mongo_uri = get_mongo_uri()
+    if not mongo_uri:
         return None
+    try:
+        client = MongoClient(
+            mongo_uri,
+            serverSelectionTimeoutMS=4000,
+            connectTimeoutMS=4000,
+        )
+        client.admin.command("ping")
+        return client
+    except Exception:
+        return None
+
+
+@st.cache_data
+def load_diabetes_data():
+    """Memuat diabetes.csv dan menyiapkan salinan bersih df_clean (0 klinis -> NaN)."""
+    df_raw = pd.read_csv("diabetes.csv")
+    df_clean = df_raw.copy()
+    df_clean[CLINICAL_ZERO_COLS] = df_clean[CLINICAL_ZERO_COLS].replace(0, np.nan)
+    return df_raw, df_clean
+
+
+def build_model_pipelines():
+    """Mendefinisikan 3 Pipeline ML anti-data leakage konsisten dengan notebook."""
+    return {
+        "Logistic Regression (Baseline)": Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scaler", StandardScaler()),
+            ("clf", LogisticRegression(class_weight="balanced", max_iter=1000, random_state=42)),
+        ]),
+        "Random Forest (Model Utama)": Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("clf", RandomForestClassifier(
+                n_estimators=200,
+                max_depth=6,
+                class_weight="balanced",
+                random_state=42,
+            )),
+        ]),
+        "Gradient Boosting": Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("clf", GradientBoostingClassifier(
+                n_estimators=100,
+                learning_rate=0.05,
+                max_depth=3,
+                random_state=42,
+            )),
+        ]),
+    }
+
+
+@st.cache_resource
+def train_all_models():
+    """Melatih ketiga pipeline pada stratified split dan menghitung seluruh metrik evaluasi."""
+    _, df_clean = load_diabetes_data()
+    X = df_clean.drop(columns=["Outcome"])
+    y = df_clean["Outcome"]
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42, stratify=y
+    )
+
+    pipelines = build_model_pipelines()
+    fitted_models = {}
+    eval_rows = []
+    eval_details = {}
+
+    for name, pipe in pipelines.items():
+        pipe.fit(X_train, y_train)
+        y_pred = pipe.predict(X_test)
+        y_proba = pipe.predict_proba(X_test)[:, 1]
+        cm = confusion_matrix(y_test, y_pred)
+        fpr, tpr, _ = roc_curve(y_test, y_proba)
+
+        fitted_models[name] = pipe
+        eval_details[name] = {
+            "cm": cm,
+            "fpr": fpr,
+            "tpr": tpr,
+            "y_pred": y_pred,
+            "y_proba": y_proba,
+        }
+        eval_rows.append({
+            "Model": name,
+            "Accuracy": round(float(accuracy_score(y_test, y_pred)), 4),
+            "Precision": round(float(precision_score(y_test, y_pred)), 4),
+            "Recall": round(float(recall_score(y_test, y_pred)), 4),
+            "F1-Score": round(float(f1_score(y_test, y_pred)), 4),
+            "ROC-AUC": round(float(roc_auc_score(y_test, y_proba)), 4),
+        })
+
+    rf_clf = fitted_models["Random Forest (Model Utama)"].named_steps["clf"]
+    feature_importance_df = pd.DataFrame({
+        "Fitur": list(X.columns),
+        "Importance": rf_clf.feature_importances_,
+    }).sort_values(by="Importance", ascending=True)
+
+    return {
+        "fitted_models": fitted_models,
+        "df_eval": pd.DataFrame(eval_rows),
+        "eval_details": eval_details,
+        "feature_importance_df": feature_importance_df,
+        "feature_names": list(X.columns),
+    }
+
+
+def triage_decision(prob):
+    """Mengonversi probabilitas diabetes menjadi level triase, warna, dan rekomendasi klinis."""
+    if prob < 0.35:
+        return {
+            "level": "Risiko Rendah",
+            "badge": "🟢",
+            "color": "#16A34A",
+            "bg": "#DCFCE7",
+            "border": "#86EFAC",
+            "rekomendasi": (
+                "Pertahankan pola hidup sehat, olahraga rutin, dan cek kesehatan berkala tiap 1 tahun."
+            ),
+        }
+    if prob < 0.65:
+        return {
+            "level": "Risiko Sedang (Waspada)",
+            "badge": "🟡",
+            "color": "#D97706",
+            "bg": "#FEF3C7",
+            "border": "#FCD34D",
+            "rekomendasi": (
+                "Modifikasi pola makan rendah gula, aktivitas fisik terukur, dan jadwalkan tes ulang "
+                "glukosa puasa dalam 1–3 bulan."
+            ),
+        }
+    return {
+        "level": "Risiko Tinggi (Prioritas)",
+        "badge": "🔴",
+        "color": "#DC2626",
+        "bg": "#FEE2E2",
+        "border": "#FCA5A5",
+        "rekomendasi": (
+            "Segera konsultasi ke dokter dan lakukan pemeriksaan konfirmasi laboratorium "
+            "(HbA1c atau TTGO)."
+        ),
+    }
 
 
 # Konfigurasi Halaman
 st.set_page_config(
-    page_title="TAS AI - Streamlit & MongoDB",
-    page_icon="🤖",
+    page_title="DSS Skrining Risiko Diabetes - TAS AI",
+    page_icon="🩺",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
 # ==========================================
-# CUSTOM CSS MODERN, BERWARNA & NON-SCROLL PAGE
+# CUSTOM CSS MODERN, BERWARNA & RESPONSIVE
 # ==========================================
 st.markdown(
     """
@@ -86,21 +245,21 @@ st.markdown(
 
         /* Layout container utama dibuat ringkas agar muat 1 layar di desktop */
         .block-container {
-            padding-top: 1.9rem;
+            padding-top: 1.85rem;
             padding-bottom: 0.5rem;
-            padding-left: 1.8rem;
-            padding-right: 1.8rem;
+            padding-left: 1.75rem;
+            padding-right: 1.75rem;
             max-width: 100%;
         }
 
         /* Hero Header Banner (Compact) */
         .hero-banner {
             background: linear-gradient(135deg, #4F46E5 0%, #7C3AED 55%, #0EA5E9 100%);
-            padding: 0.95rem 1.5rem;
+            padding: 0.9rem 1.45rem;
             border-radius: 14px;
             color: #FFFFFF;
             box-shadow: 0 8px 20px -5px rgba(79, 70, 229, 0.30);
-            margin-bottom: 0.75rem;
+            margin-bottom: 0.7rem;
             display: flex;
             justify-content: space-between;
             align-items: center;
@@ -109,14 +268,14 @@ st.markdown(
         }
         .hero-banner h1 {
             margin: 0;
-            font-size: 1.45rem;
+            font-size: 1.38rem;
             font-weight: 800;
             letter-spacing: -0.02em;
             color: #FFFFFF;
         }
         .hero-banner p {
             margin: 0.2rem 0 0 0;
-            font-size: 0.86rem;
+            font-size: 0.84rem;
             color: rgba(255, 255, 255, 0.92);
         }
         .hero-badges {
@@ -127,24 +286,24 @@ st.markdown(
         .hero-badge {
             background: rgba(255, 255, 255, 0.18);
             border: 1px solid rgba(255, 255, 255, 0.3);
-            padding: 0.22rem 0.65rem;
+            padding: 0.2rem 0.62rem;
             border-radius: 999px;
-            font-size: 0.74rem;
+            font-size: 0.73rem;
             font-weight: 600;
             color: #FFFFFF;
         }
 
         /* Heading lebih rapat */
         h2 {
-            font-size: 1.3rem !important;
-            margin-top: 0.1rem !important;
-            margin-bottom: 0.2rem !important;
+            font-size: 1.24rem !important;
+            margin-top: 0.05rem !important;
+            margin-bottom: 0.18rem !important;
             padding-top: 0 !important;
         }
         h3 {
-            font-size: 1.02rem !important;
-            margin-top: 0.25rem !important;
-            margin-bottom: 0.35rem !important;
+            font-size: 0.98rem !important;
+            margin-top: 0.2rem !important;
+            margin-bottom: 0.3rem !important;
         }
 
         /* Metric Card Styling */
@@ -153,29 +312,29 @@ st.markdown(
             border: 1px solid #E2E8F0;
             border-left: 5px solid #4F46E5;
             border-radius: 10px;
-            padding: 0.6rem 0.9rem;
+            padding: 0.55rem 0.85rem;
             box-shadow: 0 3px 10px rgba(15, 23, 42, 0.05);
         }
         [data-testid="stMetricLabel"] {
             font-weight: 600;
             color: #475569;
-            font-size: 0.8rem;
+            font-size: 0.78rem;
         }
         [data-testid="stMetricValue"] {
             font-weight: 700;
             color: #1E1B4B;
-            font-size: 1.35rem;
+            font-size: 1.28rem;
         }
 
         /* Sidebar Navigation Radio Styling */
         [data-testid="stSidebar"] div[role="radiogroup"] {
-            gap: 0.35rem;
+            gap: 0.32rem;
         }
         [data-testid="stSidebar"] div[role="radiogroup"] > label {
             background-color: #FFFFFF;
             border: 1px solid #E0E7FF;
             border-radius: 10px;
-            padding: 0.45rem 0.75rem;
+            padding: 0.42rem 0.72rem;
             width: 100%;
             margin: 0;
             cursor: pointer;
@@ -201,7 +360,7 @@ st.markdown(
             background-color: #FFFFFF;
             border: 1px solid #E2E8F0;
             border-radius: 12px;
-            padding: 0.9rem 1.1rem;
+            padding: 0.8rem 1rem;
             box-shadow: 0 4px 12px rgba(15, 23, 42, 0.04);
         }
 
@@ -212,24 +371,24 @@ st.markdown(
             color: #FFFFFF;
             border: none;
             border-radius: 10px;
-            padding: 0.45rem 1.1rem;
+            padding: 0.42rem 0.95rem;
             font-weight: 600;
-            box-shadow: 0 4px 10px rgba(79, 70, 229, 0.25);
+            box-shadow: 0 4px 10px rgba(79, 70, 229, 0.22);
             transition: transform 0.15s ease, box-shadow 0.15s ease;
         }
         div.stButton > button:hover,
         div.stFormSubmitButton > button:hover {
             transform: translateY(-1px);
-            box-shadow: 0 6px 16px rgba(79, 70, 229, 0.35);
+            box-shadow: 0 6px 16px rgba(79, 70, 229, 0.34);
             color: #FFFFFF;
         }
 
-        /* Section Card Info */
+        /* Section Subtitle */
         .section-subtitle {
             color: #475569;
-            font-size: 0.88rem;
-            margin-top: -0.15rem;
-            margin-bottom: 0.65rem;
+            font-size: 0.85rem;
+            margin-top: -0.1rem;
+            margin-bottom: 0.55rem;
         }
 
         /* Sidebar Cards & Badges */
@@ -237,21 +396,21 @@ st.markdown(
             background: #FFFFFF;
             border: 1px solid #E0E7FF;
             border-radius: 12px;
-            padding: 0.75rem 0.9rem;
-            margin-bottom: 0.65rem;
+            padding: 0.7rem 0.85rem;
+            margin-bottom: 0.6rem;
             box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
         }
         .sidebar-card h4 {
-            margin: 0 0 0.35rem 0;
+            margin: 0 0 0.32rem 0;
             color: #312E81;
-            font-size: 0.9rem;
+            font-size: 0.88rem;
             font-weight: 700;
         }
         .sidebar-card p {
-            margin: 0.15rem 0;
-            font-size: 0.8rem;
+            margin: 0.14rem 0;
+            font-size: 0.78rem;
             color: #334155;
-            line-height: 1.35;
+            line-height: 1.32;
         }
         .status-badge-ok {
             display: inline-block;
@@ -259,29 +418,58 @@ st.markdown(
             color: #166534;
             border: 1px solid #86EFAC;
             border-radius: 999px;
-            padding: 0.25rem 0.75rem;
-            font-size: 0.78rem;
+            padding: 0.24rem 0.7rem;
+            font-size: 0.76rem;
             font-weight: 700;
         }
-        .status-badge-err {
+        .status-badge-offline {
             display: inline-block;
-            background-color: #FEE2E2;
-            color: #991B1B;
-            border: 1px solid #FCA5A5;
+            background-color: #FEF3C7;
+            color: #92400E;
+            border: 1px solid #FCD34D;
             border-radius: 999px;
-            padding: 0.25rem 0.75rem;
-            font-size: 0.78rem;
+            padding: 0.24rem 0.7rem;
+            font-size: 0.76rem;
             font-weight: 700;
         }
 
-        /* Comment Card (Tab 5) */
+        /* Triage Result Card (Modul 3) */
+        .triage-card {
+            border-radius: 12px;
+            padding: 0.8rem 1rem;
+            margin-bottom: 0.55rem;
+            box-shadow: 0 3px 10px rgba(15, 23, 42, 0.05);
+        }
+        .triage-level {
+            font-size: 1.05rem;
+            font-weight: 800;
+            margin: 0 0 0.25rem 0;
+        }
+        .triage-rec {
+            font-size: 0.83rem;
+            margin: 0;
+            line-height: 1.4;
+            color: #1E293B;
+        }
+        .disclaimer-box {
+            background-color: #F1F5F9;
+            border-left: 4px solid #64748B;
+            border-radius: 8px;
+            padding: 0.5rem 0.75rem;
+            font-size: 0.76rem;
+            color: #334155;
+            margin-top: 0.45rem;
+            margin-bottom: 0.45rem;
+        }
+
+        /* Comment Card (Modul 5) */
         .comment-card {
             background: #FFFFFF;
             border: 1px solid #E2E8F0;
             border-left: 4px solid #0EA5E9;
             border-radius: 10px;
-            padding: 0.7rem 0.95rem;
-            margin-bottom: 0.6rem;
+            padding: 0.58rem 0.85rem;
+            margin-bottom: 0.5rem;
             box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
         }
         .comment-header {
@@ -289,30 +477,30 @@ st.markdown(
             justify-content: space-between;
             align-items: center;
             flex-wrap: wrap;
-            gap: 0.4rem;
-            margin-bottom: 0.3rem;
+            gap: 0.35rem;
+            margin-bottom: 0.22rem;
         }
         .comment-author {
             font-weight: 700;
             color: #0F172A;
-            font-size: 0.9rem;
+            font-size: 0.84rem;
         }
         .comment-meta {
-            font-size: 0.76rem;
+            font-size: 0.72rem;
             color: #64748B;
         }
         .comment-rating {
             background: #EEF2FF;
             color: #4338CA;
             border-radius: 999px;
-            padding: 0.12rem 0.55rem;
-            font-size: 0.76rem;
+            padding: 0.1rem 0.5rem;
+            font-size: 0.72rem;
             font-weight: 600;
         }
         .comment-body {
             color: #334155;
-            font-size: 0.86rem;
-            line-height: 1.4;
+            font-size: 0.8rem;
+            line-height: 1.35;
             margin: 0;
         }
     </style>
@@ -321,24 +509,29 @@ st.markdown(
 )
 
 # ==========================================
-# SIDEBAR INFORMATIF & NAVIGASI KIRI
+# DATA, MODEL & KONEKSI
 # ==========================================
+df_raw, df_clean = load_diabetes_data()
+model_bundle = train_all_models()
 mongo_client = get_mongo_client()
 
 menu_options = [
-    "1. Regresi Linear",
-    "2. Klasifikasi",
-    "3. Clustering",
+    "1. Eksplorasi Data Klinis",
+    "2. Komparasi Model AI",
+    "3. Simulasi Skrining & Triase",
     "4. Tambah Data & Retraining",
-    "5. Komentar Publik",
+    "5. Riwayat Skrining & Ulasan",
 ]
 
+# ==========================================
+# SIDEBAR INFORMATIF & NAVIGASI KIRI
+# ==========================================
 with st.sidebar:
     st.markdown(
         """
-        <div style="background: linear-gradient(135deg, #4F46E5, #0EA5E9); padding: 0.8rem 1rem; border-radius: 12px; color: white; margin-bottom: 0.75rem;">
-            <div style="font-size: 1.05rem; font-weight: 800;">🤖 Dashboard ML - TAS AI</div>
-            <div style="font-size: 0.78rem; opacity: 0.92;">Interactive Machine Learning & MongoDB Atlas</div>
+        <div style="background: linear-gradient(135deg, #4F46E5, #0EA5E9); padding: 0.75rem 0.95rem; border-radius: 12px; color: white; margin-bottom: 0.65rem;">
+            <div style="font-size: 1.02rem; font-weight: 800;">🩺 Dashboard ML - TAS AI</div>
+            <div style="font-size: 0.75rem; opacity: 0.92;">DSS Skrining Risiko Diabetes & MongoDB Atlas</div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -360,9 +553,9 @@ with st.sidebar:
     if mongo_client:
         st.markdown('<span class="status-badge-ok">🟢 Terhubung ke MongoDB Atlas</span>', unsafe_allow_html=True)
     else:
-        st.markdown('<span class="status-badge-err">🔴 Koneksi MongoDB Gagal</span>', unsafe_allow_html=True)
+        st.markdown('<span class="status-badge-offline">🟡 Mode Offline (MongoDB belum terhubung)</span>', unsafe_allow_html=True)
 
-    st.markdown('<div style="margin-top: 0.75rem;"><strong>🧭 Navigasi Modul</strong></div>', unsafe_allow_html=True)
+    st.markdown('<div style="margin-top: 0.65rem;"><strong>🧭 Navigasi Modul</strong></div>', unsafe_allow_html=True)
     selected_menu = st.radio(
         "Pilih Modul",
         menu_options,
@@ -372,13 +565,13 @@ with st.sidebar:
 
     st.markdown(
         """
-        <div class="sidebar-card" style="margin-top: 0.65rem;">
-            <h4>🧭 Ringkasan Fitur (5 Modul)</h4>
-            <p><strong>1. Regresi Linear:</strong> Prediksi progresi diabetes (MSE & R²).</p>
-            <p><strong>2. Klasifikasi:</strong> Random Forest Iris, Confusion Matrix & uji data baru.</p>
-            <p><strong>3. Clustering:</strong> K-Means interaktif dengan visualisasi centroid.</p>
-            <p><strong>4. Retraining:</strong> Simpan data Iris ke MongoDB & latih ulang otomatis.</p>
-            <p><strong>5. Komentar Publik:</strong> Ulasan & rating pengguna real-time.</p>
+        <div class="sidebar-card" style="margin-top: 0.55rem;">
+            <h4>📋 Ringkasan Fitur (5 Modul)</h4>
+            <p><strong>1. Eksplorasi Data:</strong> Audit hidden missing values & korelasi klinis.</p>
+            <p><strong>2. Komparasi Model:</strong> Evaluasi LogReg, Random Forest & Gradient Boosting.</p>
+            <p><strong>3. Skrining & Triase:</strong> Simulasi probabilitas risiko, rekomendasi & log DB.</p>
+            <p><strong>4. Retraining:</strong> Tambah sampel diabetes ke MongoDB & latih ulang RF.</p>
+            <p><strong>5. Riwayat & Ulasan:</strong> Log skrining pasien & ulasan pengguna.</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -391,11 +584,11 @@ st.markdown(
     """
     <div class="hero-banner">
         <div>
-            <h1>🤖 Dashboard Machine Learning - TAS AI</h1>
-            <p>Aplikasi web interaktif untuk Regresi, Klasifikasi, Clustering, Retraining Model, dan Integrasi MongoDB Atlas.</p>
+            <h1>🩺 Sistem Pendukung Keputusan Skrining Risiko Diabetes</h1>
+            <p>Intelligent Decision Support System berbasis dataset klinis Pima Indians Diabetes (<code>diabetes.csv</code>) & MongoDB Atlas.</p>
         </div>
         <div class="hero-badges">
-            <span class="hero-badge">⚡ Scikit-Learn</span>
+            <span class="hero-badge">⚡ Anti-Data Leakage Pipeline</span>
             <span class="hero-badge">📊 Plotly Interactive</span>
             <span class="hero-badge">🍃 MongoDB Atlas</span>
         </div>
@@ -405,386 +598,545 @@ st.markdown(
 )
 
 # ==========================================
-# TAB 1: REGRESI LINEAR
+# MODUL 1: EKSPLORASI DATA KLINIS
 # ==========================================
 if selected_menu == menu_options[0]:
-    st.header("📈 1. Regresi Linear (Dataset Diabetes SKLearn)")
+    st.header("1. Eksplorasi Data Klinis (Dataset Diabetes)")
     st.markdown(
-        '<p class="section-subtitle">Modul ini melatih model Regresi Linear menggunakan dataset Diabetes bawaan dari Scikit-Learn.</p>',
+        '<p class="section-subtitle">Audit kualitas data Pima Indians Diabetes: deteksi nilai 0 mustahil secara medis (hidden missing values) dan korelasi fitur setelah pembersihan.</p>',
         unsafe_allow_html=True,
     )
 
-    diabetes = load_diabetes(as_frame=True)
-    df_reg = diabetes.frame
-    X_reg = df_reg.drop(columns=["target"])
-    y_reg = df_reg["target"]
+    total_obs = len(df_raw)
+    diabetes_pct = float(df_raw["Outcome"].mean() * 100)
+    insulin_zero_pct = float((df_raw["Insulin"] == 0).mean() * 100)
+    dup_count = int(df_raw.duplicated().sum())
 
-    col_left, col_right = st.columns([1, 1.35])
+    m1, m2, m3, m4 = st.columns(4)
+    with m1:
+        st.metric("Total Observasi", f"{total_obs}")
+    with m2:
+        st.metric("Kasus Diabetes (Outcome=1)", f"{diabetes_pct:.1f}%")
+    with m3:
+        st.metric("Hidden Missing Insulin", f"{insulin_zero_pct:.1f}%")
+    with m4:
+        st.metric("Baris Duplikat", f"{dup_count}")
+
+    col_left, col_right = st.columns([1, 1.15])
     with col_left:
-        test_size_reg = st.slider("Pilih Rasio Data Uji (Test Size)", 0.1, 0.5, 0.2, key="reg_split")
-        X_train_r, X_test_r, y_train_r, y_test_r = train_test_split(X_reg, y_reg, test_size=test_size_reg, random_state=42)
+        hidden_df = pd.DataFrame({
+            "Fitur Klinis": CLINICAL_ZERO_COLS,
+            "Jumlah_0": [int((df_raw[col] == 0).sum()) for col in CLINICAL_ZERO_COLS],
+            "Persentase": [round(float((df_raw[col] == 0).mean() * 100), 2) for col in CLINICAL_ZERO_COLS],
+        }).sort_values(by="Persentase", ascending=True)
 
-        model_reg = LinearRegression()
-        model_reg.fit(X_train_r, y_train_r)
-        y_pred_r = model_reg.predict(X_test_r)
-
-        m1, m2 = st.columns(2)
-        with m1:
-            st.metric("Mean Squared Error (MSE)", f"{mean_squared_error(y_test_r, y_pred_r):.2f}")
-        with m2:
-            st.metric("R² Score", f"{r2_score(y_test_r, y_pred_r):.4f}")
-
-        st.subheader("Preview Dataset")
-        st.dataframe(df_reg.head(10), use_container_width=True, height=225)
-
-    with col_right:
-        df_reg_plot = pd.DataFrame({
-            "Aktual": y_test_r.values,
-            "Prediksi": y_pred_r,
-            "Selisih": np.abs(y_test_r.values - y_pred_r),
-        })
-
-        fig1 = px.scatter(
-            df_reg_plot,
-            x="Aktual",
-            y="Prediksi",
-            color="Selisih",
-            color_continuous_scale=["#0EA5E9", "#4F46E5", "#EC4899"],
-            hover_data={"Aktual": ":.1f", "Prediksi": ":.1f", "Selisih": ":.2f"},
-            labels={"Aktual": "Nilai Aktual Target", "Prediksi": "Nilai Prediksi Target", "Selisih": "Error Absolut"},
-            title="Visualisasi Nilai Aktual vs Prediksi (Interaktif)",
+        fig_hm = px.bar(
+            hidden_df,
+            x="Persentase",
+            y="Fitur Klinis",
+            orientation="h",
+            text="Persentase",
+            color="Persentase",
+            color_continuous_scale=["#38BDF8", "#6366F1", "#EC4899"],
+            hover_data={"Jumlah_0": True, "Persentase": ":.2f"},
+            title="Persentase Hidden Missing Values (Nilai 0 Klinis)",
+            labels={"Persentase": "Persentase Nilai 0 (%)", "Fitur Klinis": "Fitur"},
             template="plotly_white",
         )
-        min_val = float(min(y_test_r.min(), y_pred_r.min()))
-        max_val = float(max(y_test_r.max(), y_pred_r.max()))
-        fig1.add_trace(
-            go.Scatter(
-                x=[min_val, max_val],
-                y=[min_val, max_val],
-                mode="lines",
-                name="Garis Prediksi Ideal",
-                line=dict(color="#F43F5E", width=2.5, dash="dash"),
-            )
-        )
-        fig1.update_traces(marker=dict(size=8, opacity=0.82, line=dict(width=1, color="#FFFFFF")), selector=dict(mode="markers"))
-        fig1.update_layout(
-            height=410,
+        fig_hm.update_traces(texttemplate="%{text:.2f}%", textposition="outside")
+        fig_hm.update_layout(
+            height=330,
+            coloraxis_showscale=False,
+            xaxis=dict(range=[0, 62]),
             paper_bgcolor="rgba(0,0,0,0)",
             plot_bgcolor="#FFFFFF",
-            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-            margin=dict(l=15, r=15, t=55, b=15),
+            margin=dict(l=10, r=20, t=42, b=10),
         )
-        st.plotly_chart(fig1, use_container_width=True)
+        st.plotly_chart(fig_hm, use_container_width=True)
+
+    with col_right:
+        corr_mat = df_clean.corr().round(2)
+        fig_corr = px.imshow(
+            corr_mat,
+            text_auto=True,
+            color_continuous_scale="RdBu_r",
+            zmin=-0.5,
+            zmax=1.0,
+            aspect="auto",
+            title="Heatmap Korelasi Klinis (Setelah Konversi 0 → NaN)",
+            template="plotly_white",
+        )
+        fig_corr.update_traces(textfont=dict(size=10))
+        fig_corr.update_layout(
+            height=330,
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="#FFFFFF",
+            margin=dict(l=10, r=10, t=42, b=10),
+        )
+        st.plotly_chart(fig_corr, use_container_width=True)
 
 # ==========================================
-# TAB 2: KLASIFIKASI
+# MODUL 2: KOMPARASI MODEL AI
 # ==========================================
 elif selected_menu == menu_options[1]:
-    st.header("🌺 2. Klasifikasi Bunga Iris (Random Forest)")
+    st.header("2. Komparasi Model AI (Pipeline Anti-Data Leakage)")
     st.markdown(
-        '<p class="section-subtitle">Modul ini memprediksi spesies bunga Iris menggunakan algoritma Random Forest Classifier.</p>',
+        '<p class="section-subtitle">Perbandingan Logistic Regression, Random Forest, dan Gradient Boosting dengan SimpleImputer(median) di dalam Pipeline pada Stratified Split 80:20.</p>',
         unsafe_allow_html=True,
     )
 
-    iris = load_iris(as_frame=True)
-    df_cls = iris.frame
-    X_cls = iris.data
-    y_cls = iris.target
+    df_eval = model_bundle["df_eval"]
+    eval_details = model_bundle["eval_details"]
+    df_fi = model_bundle["feature_importance_df"]
 
-    col_left, col_cm, col_form = st.columns([1, 1.05, 0.95])
+    col_left, col_right = st.columns([1.1, 1])
     with col_left:
-        n_trees = st.slider("Jumlah Pohon (n_estimators)", 10, 100, 50, step=10, key="cls_trees")
-        test_size_cls = st.slider("Rasio Data Uji (Test Size)", 0.1, 0.5, 0.2, key="cls_split")
+        st.dataframe(df_eval, use_container_width=True, height=142, hide_index=True)
 
-        X_train_c, X_test_c, y_train_c, y_test_c = train_test_split(X_cls, y_cls, test_size=test_size_cls, random_state=42)
-        model_cls = RandomForestClassifier(n_estimators=n_trees, random_state=42)
-        model_cls.fit(X_train_c, y_train_c)
-        y_pred_c = model_cls.predict(X_test_c)
-        acc = accuracy_score(y_test_c, y_pred_c)
+        metrics_cols = ["Accuracy", "Precision", "Recall", "F1-Score", "ROC-AUC"]
+        df_melt = df_eval.melt(
+            id_vars="Model",
+            value_vars=metrics_cols,
+            var_name="Metrik",
+            value_name="Skor",
+        )
+        fig_bar = px.bar(
+            df_melt,
+            x="Metrik",
+            y="Skor",
+            color="Model",
+            barmode="group",
+            color_discrete_sequence=["#0EA5E9", "#4F46E5", "#10B981"],
+            title="Perbandingan Metrik Evaluasi 3 Model",
+            template="plotly_white",
+        )
+        fig_bar.update_layout(
+            height=295,
+            yaxis=dict(range=[0, 1.05]),
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="#FFFFFF",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1, font=dict(size=10)),
+            margin=dict(l=10, r=10, t=55, b=10),
+        )
+        st.plotly_chart(fig_bar, use_container_width=True)
 
-        st.metric("Tingkat Akurasi Model", f"{acc * 100:.2f}%")
-        st.subheader("Preview Dataset Iris")
-        st.dataframe(df_cls.head(10), use_container_width=True, height=175)
-
-    with col_cm:
-        st.subheader("Confusion Matrix")
-        cm = confusion_matrix(y_test_c, y_pred_c)
-        target_labels = [name.capitalize() for name in iris.target_names]
-        fig2 = px.imshow(
+    with col_right:
+        chosen_model = st.selectbox(
+            "Pilih Model untuk Confusion Matrix",
+            options=list(eval_details.keys()),
+            index=1,
+            key="cm_model_select",
+        )
+        cm = eval_details[chosen_model]["cm"]
+        fig_cm = px.imshow(
             cm,
             text_auto=True,
-            x=target_labels,
-            y=target_labels,
+            x=["Tidak (0)", "Diabetes (1)"],
+            y=["Tidak (0)", "Diabetes (1)"],
             color_continuous_scale=[[0, "#EEF2FF"], [0.5, "#6366F1"], [1, "#312E81"]],
             labels=dict(x="Prediksi Model", y="Kelas Aktual", color="Jumlah"),
             aspect="auto",
+            title=f"Confusion Matrix — {chosen_model}",
             template="plotly_white",
         )
-        fig2.update_traces(textfont=dict(size=15, family="sans-serif"))
-        fig2.update_layout(
-            height=360,
+        fig_cm.update_traces(textfont=dict(size=14))
+        fig_cm.update_layout(
+            height=180,
+            coloraxis_showscale=False,
             paper_bgcolor="rgba(0,0,0,0)",
             plot_bgcolor="#FFFFFF",
-            margin=dict(l=10, r=10, t=20, b=10),
+            margin=dict(l=10, r=10, t=36, b=8),
         )
-        st.plotly_chart(fig2, use_container_width=True)
+        st.plotly_chart(fig_cm, use_container_width=True)
 
-    with col_form:
-        st.subheader("Uji Prediksi Data Baru")
-        with st.container(border=True):
-            c_in1, c_in2 = st.columns(2)
-            with c_in1:
-                sl = st.number_input("Sepal Length (cm)", min_value=4.0, max_value=8.0, value=5.1)
-                pl = st.number_input("Petal Length (cm)", min_value=1.0, max_value=7.0, value=1.4)
-            with c_in2:
-                sw = st.number_input("Sepal Width (cm)", min_value=2.0, max_value=4.5, value=3.5)
-                pw = st.number_input("Petal Width (cm)", min_value=0.1, max_value=2.5, value=0.2)
-
-            if st.button("Prediksi Spesies", use_container_width=True):
-                input_data = pd.DataFrame([[sl, sw, pl, pw]], columns=iris.feature_names)
-                res = model_cls.predict(input_data)[0]
-                st.success(f"Hasil Prediksi Spesies: **{iris.target_names[res].upper()}**")
+        fig_fi = px.bar(
+            df_fi,
+            x="Importance",
+            y="Fitur",
+            orientation="h",
+            color="Importance",
+            color_continuous_scale=["#93C5FD", "#6366F1", "#312E81"],
+            title="Feature Importance — Random Forest (Model Utama)",
+            template="plotly_white",
+        )
+        fig_fi.update_traces(texttemplate="%{x:.3f}", textposition="outside")
+        fig_fi.update_layout(
+            height=195,
+            coloraxis_showscale=False,
+            xaxis=dict(range=[0, float(df_fi["Importance"].max()) * 1.22]),
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="#FFFFFF",
+            margin=dict(l=10, r=20, t=36, b=8),
+        )
+        st.plotly_chart(fig_fi, use_container_width=True)
 
 # ==========================================
-# TAB 3: CLUSTERING
+# MODUL 3: SIMULASI SKRINING & TRIASE
 # ==========================================
 elif selected_menu == menu_options[2]:
-    st.header("🎯 3. Clustering Data (K-Means)")
+    st.header("3. Simulasi Skrining & Triase Risiko Diabetes")
     st.markdown(
-        '<p class="section-subtitle">Modul ini mengelompokkan titik data secara otomatis tanpa label menggunakan algoritma K-Means.</p>',
+        '<p class="section-subtitle">Masukkan profil klinis pasien atau gunakan tombol preset skenario untuk memprediksi probabilitas risiko dan rekomendasi triase.</p>',
         unsafe_allow_html=True,
     )
 
-    col_left, col_right = st.columns([1, 1.35])
+    PRESETS = {
+        "low": {
+            "in_code": "PAS-LOW-01",
+            "in_preg": 1, "in_glu": 92.0, "in_bp": 68.0, "in_skin": 22.0,
+            "in_ins": 85.0, "in_bmi": 23.5, "in_dpf": 0.21, "in_age": 24,
+        },
+        "med": {
+            "in_code": "PAS-MED-02",
+            "in_preg": 2, "in_glu": 122.0, "in_bp": 74.0, "in_skin": 28.0,
+            "in_ins": 125.0, "in_bmi": 30.5, "in_dpf": 0.38, "in_age": 32,
+        },
+        "high": {
+            "in_code": "PAS-HIGH-03",
+            "in_preg": 6, "in_glu": 178.0, "in_bp": 88.0, "in_skin": 38.0,
+            "in_ins": 240.0, "in_bmi": 38.4, "in_dpf": 0.85, "in_age": 49,
+        },
+    }
+
+    for k, v in PRESETS["med"].items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+
+    def apply_preset(preset_key):
+        for field_key, field_val in PRESETS[preset_key].items():
+            st.session_state[field_key] = field_val
+
+    col_left, col_right = st.columns([1.05, 1.1])
     with col_left:
-        n_clusters = st.slider("Pilih Jumlah Cluster (k)", min_value=2, max_value=6, value=3, key="k_val")
-        n_samples = st.slider("Jumlah Sampel Data", min_value=100, max_value=500, value=300, step=50, key="sample_val")
+        b1, b2, b3 = st.columns(3)
+        with b1:
+            st.button("🟢 Skenario 1: Rendah", on_click=apply_preset, args=("low",), use_container_width=True)
+        with b2:
+            st.button("🟡 Skenario 2: Sedang", on_click=apply_preset, args=("med",), use_container_width=True)
+        with b3:
+            st.button("🔴 Skenario 3: Tinggi", on_click=apply_preset, args=("high",), use_container_width=True)
 
-        X_cluster, _ = make_blobs(n_samples=n_samples, centers=4, cluster_std=0.8, random_state=42)
-        df_cluster = pd.DataFrame(X_cluster, columns=["Fitur_X", "Fitur_Y"])
+        with st.container(border=True):
+            patient_code = st.text_input("Kode / Inisial Pasien (Opsional, jaga privasi)", key="in_code")
+            c_in1, c_in2 = st.columns(2)
+            with c_in1:
+                preg = st.number_input("Pregnancies", min_value=0, max_value=20, step=1, key="in_preg")
+                glu = st.number_input("Glucose (mg/dL)", min_value=0.0, max_value=300.0, step=1.0, key="in_glu")
+                bp = st.number_input("BloodPressure (mmHg)", min_value=0.0, max_value=200.0, step=1.0, key="in_bp")
+                skin = st.number_input("SkinThickness (mm)", min_value=0.0, max_value=120.0, step=1.0, key="in_skin")
+            with c_in2:
+                ins = st.number_input("Insulin (mu U/ml)", min_value=0.0, max_value=900.0, step=1.0, key="in_ins")
+                bmi = st.number_input("BMI (kg/m²)", min_value=0.0, max_value=80.0, step=0.1, key="in_bmi")
+                dpf = st.number_input("DiabetesPedigreeFunction", min_value=0.0, max_value=3.0, step=0.01, key="in_dpf")
+                age = st.number_input("Age (tahun)", min_value=1, max_value=120, step=1, key="in_age")
 
-        kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
-        labels = kmeans.fit_predict(X_cluster)
-        centroids = kmeans.cluster_centers_
+            analyze_clicked = st.button("Analisis Risiko & Triase", use_container_width=True)
 
-        st.metric("Nilai Inertia (SSE)", f"{kmeans.inertia_:.2f}")
-        st.subheader("Preview Data Sintetis")
-        st.dataframe(df_cluster.head(10), use_container_width=True, height=180)
+        if analyze_clicked:
+            raw_input = {
+                "Pregnancies": int(preg),
+                "Glucose": float(glu),
+                "BloodPressure": float(bp),
+                "SkinThickness": float(skin),
+                "Insulin": float(ins),
+                "BMI": float(bmi),
+                "DiabetesPedigreeFunction": float(dpf),
+                "Age": int(age),
+            }
+            df_in = pd.DataFrame([raw_input], columns=model_bundle["feature_names"])
+            df_in[CLINICAL_ZERO_COLS] = df_in[CLINICAL_ZERO_COLS].replace(0, np.nan)
+
+            model_probs = {
+                m_name: float(m_pipe.predict_proba(df_in)[:, 1][0])
+                for m_name, m_pipe in model_bundle["fitted_models"].items()
+            }
+            main_prob = model_probs["Random Forest (Model Utama)"]
+            triage_info = triage_decision(main_prob)
+
+            st.session_state["last_screening"] = {
+                "kode_pasien": patient_code.strip() if patient_code.strip() else "ANONIM",
+                "input": raw_input,
+                "model_probs": model_probs,
+                "main_prob": main_prob,
+                "triage": triage_info,
+            }
 
     with col_right:
-        df_cluster_plot = df_cluster.copy()
-        df_cluster_plot["Cluster"] = [f"Cluster {lbl + 1}" for lbl in labels]
+        screening = st.session_state.get("last_screening")
+        if screening:
+            main_prob = screening["main_prob"]
+            triage = screening["triage"]
 
-        palette = ["#4F46E5", "#0EA5E9", "#10B981", "#F59E0B", "#EC4899", "#8B5CF6"]
-        fig3 = px.scatter(
-            df_cluster_plot,
-            x="Fitur_X",
-            y="Fitur_Y",
-            color="Cluster",
-            color_discrete_sequence=palette,
-            title=f"Visualisasi Cluster & Centroid K-Means (k = {n_clusters})",
-            labels={"Fitur_X": "Fitur X", "Fitur_Y": "Fitur Y"},
-            template="plotly_white",
-        )
-        fig3.update_traces(marker=dict(size=8, opacity=0.82, line=dict(width=0.8, color="#FFFFFF")))
-        fig3.add_trace(
-            go.Scatter(
-                x=centroids[:, 0],
-                y=centroids[:, 1],
-                mode="markers",
-                name="Centroid (Pusat Cluster)",
-                marker=dict(
-                    symbol="x",
-                    size=15,
-                    color="#EF4444",
-                    line=dict(width=2, color="#0F172A"),
-                ),
-                hovertemplate="Centroid<br>Fitur X: %{x:.2f}<br>Fitur Y: %{y:.2f}<extra></extra>",
+            fig_gauge = go.Figure(
+                go.Indicator(
+                    mode="gauge+number",
+                    value=round(main_prob * 100, 2),
+                    number={"suffix": "%", "font": {"size": 30, "color": "#0F172A"}},
+                    title={"text": "Probabilitas Risiko Diabetes (Random Forest)", "font": {"size": 13}},
+                    gauge={
+                        "axis": {"range": [0, 100]},
+                        "bar": {"color": triage["color"]},
+                        "steps": [
+                            {"range": [0, 35], "color": "#DCFCE7"},
+                            {"range": [35, 65], "color": "#FEF3C7"},
+                            {"range": [65, 100], "color": "#FEE2E2"},
+                        ],
+                        "threshold": {
+                            "line": {"color": "#0F172A", "width": 3},
+                            "thickness": 0.75,
+                            "value": round(main_prob * 100, 2),
+                        },
+                    },
+                )
             )
-        )
-        fig3.update_layout(
-            height=410,
-            paper_bgcolor="rgba(0,0,0,0)",
-            plot_bgcolor="#FFFFFF",
-            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-            margin=dict(l=15, r=15, t=55, b=15),
-        )
-        st.plotly_chart(fig3, use_container_width=True)
+            fig_gauge.update_layout(
+                height=195,
+                paper_bgcolor="rgba(0,0,0,0)",
+                margin=dict(l=20, r=20, t=35, b=5),
+            )
+            st.plotly_chart(fig_gauge, use_container_width=True)
+
+            st.markdown(
+                f"""
+                <div class="triage-card" style="background:{triage['bg']}; border:1px solid {triage['border']}; border-left:5px solid {triage['color']};">
+                    <div class="triage-level" style="color:{triage['color']};">{triage['badge']} {html.escape(triage['level'])}</div>
+                    <p class="triage-rec"><strong>Rekomendasi:</strong> {html.escape(triage['rekomendasi'])}</p>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            p_cols = st.columns(3)
+            short_names = [
+                ("Logistic Reg.", "Logistic Regression (Baseline)"),
+                ("Random Forest", "Random Forest (Model Utama)"),
+                ("Grad. Boosting", "Gradient Boosting"),
+            ]
+            for col_p, (short_lbl, full_lbl) in zip(p_cols, short_names):
+                with col_p:
+                    st.metric(short_lbl, f"{screening['model_probs'][full_lbl] * 100:.1f}%")
+
+            st.markdown(
+                '<div class="disclaimer-box">⚠️ <strong>Disclaimer Medis:</strong> Hasil ini merupakan alat bantu skrining awal berbasis AI dan <strong>bukan diagnosis final dokter</strong>.</div>',
+                unsafe_allow_html=True,
+            )
+
+            if st.button("💾 Simpan Hasil Skrining ke MongoDB", use_container_width=True):
+                if mongo_client:
+                    log_doc = {
+                        "kode_pasien": screening["kode_pasien"],
+                        **screening["input"],
+                        "probabilitas_rf": round(main_prob, 4),
+                        "probabilitas_logreg": round(screening["model_probs"]["Logistic Regression (Baseline)"], 4),
+                        "probabilitas_gb": round(screening["model_probs"]["Gradient Boosting"], 4),
+                        "level_triase": triage["level"],
+                        "rekomendasi": triage["rekomendasi"],
+                        "waktu": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                    mongo_client[DB_NAME]["diabetes_screening_logs"].insert_one(log_doc)
+                    st.success(f"✅ Hasil skrining `{screening['kode_pasien']}` tersimpan ke MongoDB!")
+                else:
+                    st.warning("🟡 Mode Offline: MongoDB belum terhubung, hasil skrining tidak dapat disimpan ke cloud.")
+        else:
+            st.info(
+                "👈 Pilih salah satu tombol **Preset Skenario** atau isi fitur klinis pasien di sebelah kiri, "
+                "lalu klik **Analisis Risiko & Triase** untuk melihat probabilitas, grafik gauge, dan rekomendasi triase."
+            )
 
 # ==========================================
-# TAB 4: TAMBAH DATA & RETRAINING (MONGODB)
+# MODUL 4: TAMBAH DATA & RETRAINING
 # ==========================================
 elif selected_menu == menu_options[3]:
-    st.header("📥 4. Tambah Data & Retrain Model (MongoDB Integration)")
+    st.header("4. Tambah Data Klinis & Retraining Model")
     st.markdown(
-        '<p class="section-subtitle">Masukkan sampel data Bunga Iris baru untuk disimpan ke MongoDB Atlas dan melatih ulang model secara otomatis.</p>',
+        '<p class="section-subtitle">Tambahkan data pasien terverifikasi (Outcome 0/1) ke MongoDB collection diabetes_custom untuk melatih ulang Pipeline Random Forest.</p>',
         unsafe_allow_html=True,
     )
 
     top_metrics = st.container()
-    col_form, col_table = st.columns([1, 1.15])
+    col_form, col_table = st.columns([1.05, 1])
 
-    # 1. Form Input Data Baru
     with col_form:
-        with st.form("form_tambah_data"):
-            st.subheader("Form Input Sampel Baru")
-            col1, col2 = st.columns(2)
+        with st.form("form_tambah_diabetes"):
+            st.subheader("Form Sampel Klinis Terverifikasi")
+            c1, c2 = st.columns(2)
+            with c1:
+                rt_preg = st.number_input("Pregnancies", min_value=0, max_value=20, value=2, step=1)
+                rt_glu = st.number_input("Glucose (mg/dL)", min_value=1.0, max_value=300.0, value=130.0, step=1.0)
+                rt_bp = st.number_input("BloodPressure (mmHg)", min_value=1.0, max_value=200.0, value=76.0, step=1.0)
+                rt_skin = st.number_input("SkinThickness (mm)", min_value=1.0, max_value=120.0, value=28.0, step=1.0)
+            with c2:
+                rt_ins = st.number_input("Insulin (mu U/ml)", min_value=1.0, max_value=900.0, value=140.0, step=1.0)
+                rt_bmi = st.number_input("BMI (kg/m²)", min_value=10.0, max_value=80.0, value=31.2, step=0.1)
+                rt_dpf = st.number_input("DiabetesPedigreeFunction", min_value=0.01, max_value=3.0, value=0.42, step=0.01)
+                rt_age = st.number_input("Age (tahun)", min_value=1, max_value=120, value=35, step=1)
 
-            with col1:
-                sepal_length = st.number_input("Sepal Length (cm)", min_value=0.1, max_value=10.0, value=5.1, step=0.1)
-                sepal_width = st.number_input("Sepal Width (cm)", min_value=0.1, max_value=10.0, value=3.5, step=0.1)
+            rt_outcome = st.selectbox(
+                "Outcome Terverifikasi",
+                options=[0, 1],
+                format_func=lambda x: "0 — Tidak Diabetes" if x == 0 else "1 — Diabetes",
+            )
+            btn_retrain = st.form_submit_button("Simpan ke MongoDB & Retrain Model", use_container_width=True)
 
-            with col2:
-                petal_length = st.number_input("Petal Length (cm)", min_value=0.1, max_value=10.0, value=1.4, step=0.1)
-                petal_width = st.number_input("Petal Width (cm)", min_value=0.1, max_value=10.0, value=0.2, step=0.1)
-
-            target_species = st.selectbox("Spesies Target", options=[0, 1, 2], format_func=lambda x: ["Setosa", "Versicolor", "Virginica"][x])
-
-            btn_submit = st.form_submit_button("Simpan ke MongoDB & Retrain Model", use_container_width=True)
-
-    # 2. Proses Simpan & Retrain
-    client = get_mongo_client()
-
-    if client:
-        db = client["tas_ai_db"]
-        collection = db["iris_custom"]
-
-        if btn_submit:
+    custom_data = []
+    if mongo_client:
+        col_custom = mongo_client[DB_NAME]["diabetes_custom"]
+        if btn_retrain:
             new_doc = {
-                "sepal_length": sepal_length,
-                "sepal_width": sepal_width,
-                "petal_length": petal_length,
-                "petal_width": petal_width,
-                "target": int(target_species),
+                "Pregnancies": int(rt_preg),
+                "Glucose": float(rt_glu),
+                "BloodPressure": float(rt_bp),
+                "SkinThickness": float(rt_skin),
+                "Insulin": float(rt_ins),
+                "BMI": float(rt_bmi),
+                "DiabetesPedigreeFunction": float(rt_dpf),
+                "Age": int(rt_age),
+                "Outcome": int(rt_outcome),
             }
-            collection.insert_one(new_doc)
+            col_custom.insert_one(new_doc)
             with col_form:
-                st.success("✅ Data baru berhasil disimpan ke MongoDB Atlas!")
+                st.success("✅ Data klinis baru berhasil disimpan ke `diabetes_custom`!")
 
-        # 3. Ambil Data Bawaan + Data Tambahan dari MongoDB
-        iris_data = load_iris()
-        df_base = pd.DataFrame(iris_data.data, columns=["sepal_length", "sepal_width", "petal_length", "petal_width"])
-        df_base["target"] = iris_data.target
+        custom_data = list(col_custom.find({}, {"_id": 0}))
+    elif btn_retrain:
+        with col_form:
+            st.warning("🟡 Mode Offline: Data tidak tersimpan ke MongoDB karena koneksi belum tersedia.")
 
-        # Load data tambahan dari database MongoDB
-        custom_data = list(collection.find({}, {"_id": 0}))
-        if custom_data:
-            df_custom = pd.DataFrame(custom_data)
-            df_full = pd.concat([df_base, df_custom], ignore_index=True)
-        else:
-            df_full = df_base.copy()
-
-        # 4. Process Retraining Model
-        X_retrain = df_full[["sepal_length", "sepal_width", "petal_length", "petal_width"]]
-        y_retrain = df_full["target"]
-
-        X_train_rt, X_test_rt, y_train_rt, y_test_rt = train_test_split(X_retrain, y_retrain, test_size=0.2, random_state=42)
-        model_retrain = RandomForestClassifier(n_estimators=50, random_state=42)
-        model_retrain.fit(X_train_rt, y_train_rt)
-
-        acc_retrain = accuracy_score(y_test_rt, model_retrain.predict(X_test_rt))
-
-        # 5. Ringkasan Status Dataset (4 Kolom Sejajar)
-        with top_metrics:
-            m_col1, m_col2, m_col3, m_col4 = st.columns(4)
-            with m_col1:
-                st.metric(label="Data Original", value="150")
-            with m_col2:
-                st.metric(label="Data MongoDB", value=f"{len(custom_data)}")
-            with m_col3:
-                st.metric(label="Total Dataset", value=f"{len(df_full)}")
-            with m_col4:
-                st.metric(label="Akurasi Retrain", value=f"{acc_retrain * 100:.2f}%")
-
-        with col_table:
-            st.subheader("📋 Sampel Data Tambahan dari MongoDB")
-            if custom_data:
-                st.dataframe(pd.DataFrame(custom_data).tail(8), use_container_width=True, height=270)
-            else:
-                st.info("Belum ada data tambahan di collection `iris_custom`. Tambahkan sampel baru melalui form di sebelah kiri.")
-
+    if custom_data:
+        df_custom = pd.DataFrame(custom_data)[df_raw.columns]
+        df_full_raw = pd.concat([df_raw, df_custom], ignore_index=True)
     else:
-        st.error("❌ Gagal terhubung ke MongoDB Atlas. Pastikan koneksi internet stabil.")
+        df_full_raw = df_raw.copy()
+
+    df_full_clean = df_full_raw.copy()
+    df_full_clean[CLINICAL_ZERO_COLS] = df_full_clean[CLINICAL_ZERO_COLS].replace(0, np.nan)
+
+    X_rt = df_full_clean.drop(columns=["Outcome"])
+    y_rt = df_full_clean["Outcome"]
+    X_tr_rt, X_te_rt, y_tr_rt, y_te_rt = train_test_split(
+        X_rt, y_rt, test_size=0.2, random_state=42, stratify=y_rt
+    )
+    rf_retrain = Pipeline([
+        ("imputer", SimpleImputer(strategy="median")),
+        ("clf", RandomForestClassifier(
+            n_estimators=200,
+            max_depth=6,
+            class_weight="balanced",
+            random_state=42,
+        )),
+    ])
+    rf_retrain.fit(X_tr_rt, y_tr_rt)
+    y_pred_rt = rf_retrain.predict(X_te_rt)
+    recall_rt = recall_score(y_te_rt, y_pred_rt)
+    acc_rt = accuracy_score(y_te_rt, y_pred_rt)
+
+    with top_metrics:
+        mc1, mc2, mc3, mc4 = st.columns(4)
+        with mc1:
+            st.metric("Data Original", f"{len(df_raw)}")
+        with mc2:
+            st.metric("Data MongoDB", f"{len(custom_data)}")
+        with mc3:
+            st.metric("Total Dataset", f"{len(df_full_raw)}")
+        with mc4:
+            st.metric("Recall / Akurasi Retrain", f"{recall_rt * 100:.2f}%", delta=f"Acc: {acc_rt * 100:.2f}%")
+
+    with col_table:
+        st.subheader("📋 Sampel Data Tambahan (`diabetes_custom`)")
+        if custom_data:
+            st.dataframe(pd.DataFrame(custom_data).tail(10), use_container_width=True, height=295, hide_index=True)
+        elif mongo_client:
+            st.info("Belum ada data tambahan di `diabetes_custom`. Tambahkan sampel terverifikasi lewat form di kiri.")
+        else:
+            st.warning("🟡 Mode Offline: Model tetap dapat dilatih ulang secara lokal dengan 768 data original `diabetes.csv`.")
 
 # ==========================================
-# TAB 5: KOMENTAR PUBLIK (MONGODB INTEGRATION)
+# MODUL 5: RIWAYAT SKRINING & ULASAN
 # ==========================================
 elif selected_menu == menu_options[4]:
-    st.header("💬 5. Komentar & Ulasan Publik")
+    st.header("5. Riwayat Skrining Pasien & Ulasan Pengguna")
     st.markdown(
-        '<p class="section-subtitle">Berikan masukan, saran, atau komentar Anda mengenai Dashboard Machine Learning ini. Data akan tersimpan di MongoDB Atlas.</p>',
+        '<p class="section-subtitle">Pantau log hasil skrining diabetes pasien dan berikan ulasan evaluasi terhadap Sistem Pendukung Keputusan.</p>',
         unsafe_allow_html=True,
     )
 
-    client = get_mongo_client()
+    col_history, col_reviews = st.columns([1.08, 1])
 
-    if client:
-        db = client["tas_ai_db"]
-        comments_col = db["komentar"]
+    with col_history:
+        st.subheader("🩺 Riwayat Skrining Pasien Terbaru")
+        if mongo_client:
+            logs_col = mongo_client[DB_NAME]["diabetes_screening_logs"]
+            list_logs = list(logs_col.find({}, {"_id": 0}).sort("waktu", -1).limit(30))
+            if list_logs:
+                df_logs = pd.DataFrame(list_logs)
+                preferred_cols = [
+                    c for c in ["waktu", "kode_pasien", "probabilitas_rf", "level_triase", "Glucose", "BMI", "Age"]
+                    if c in df_logs.columns
+                ]
+                df_logs_view = df_logs[preferred_cols].copy()
+                if "probabilitas_rf" in df_logs_view.columns:
+                    df_logs_view["probabilitas_rf"] = (df_logs_view["probabilitas_rf"] * 100).round(1).astype(str) + "%"
+                df_logs_view = df_logs_view.rename(columns={
+                    "waktu": "Waktu",
+                    "kode_pasien": "Kode Pasien",
+                    "probabilitas_rf": "Risiko RF",
+                    "level_triase": "Level Triase",
+                })
+                st.metric("Total Log Skrining Tersimpan", f"{logs_col.count_documents({})}")
+                st.dataframe(df_logs_view, use_container_width=True, height=285, hide_index=True)
+            else:
+                st.info("Belum ada riwayat skrining tersimpan. Simpan hasil dari modul **3. Simulasi Skrining & Triase**.")
+        else:
+            st.warning("🟡 Mode Offline: Riwayat skrining MongoDB (`diabetes_screening_logs`) tidak tersedia saat offline.")
 
-        top_metrics = st.container()
-        col_form, col_list = st.columns([1, 1.15])
+    with col_reviews:
+        st.subheader("💬 Form & Ulasan Pengguna")
+        if mongo_client:
+            comments_col = mongo_client[DB_NAME]["komentar"]
 
-        # Form Input Komentar Baru
-        with col_form:
             with st.form("form_komentar"):
-                st.subheader("Tulis Ulasan Anda")
-                col_k1, col_k2 = st.columns(2)
-
-                with col_k1:
+                ck1, ck2 = st.columns(2)
+                with ck1:
                     nama_pengirim = st.text_input("Nama Lengkap", placeholder="Masukkan nama Anda...")
-                with col_k2:
+                with ck2:
                     email_pengirim = st.text_input("Email (Opsional)", placeholder="contoh@email.com")
 
-                rating = st.select_slider("Rating Kepuasan Dashboard", options=["⭐", "⭐⭐", "⭐⭐⭐", "⭐⭐⭐⭐", "⭐⭐⭐⭐⭐"], value="⭐⭐⭐⭐⭐")
-                pesan_komentar = st.text_area("Pesan Komentar / Masukan", placeholder="Tuliskan ulasan atau saran Anda di sini...", height=75)
-
+                rating = st.select_slider(
+                    "Rating Kepuasan DSS",
+                    options=["⭐", "⭐⭐", "⭐⭐⭐", "⭐⭐⭐⭐", "⭐⭐⭐⭐⭐"],
+                    value="⭐⭐⭐⭐⭐",
+                )
+                pesan_komentar = st.text_area(
+                    "Pesan Komentar / Masukan",
+                    placeholder="Tuliskan ulasan atau masukan Anda...",
+                    height=55,
+                )
                 btn_kirim = st.form_submit_button("Kirim Ulasan", use_container_width=True)
 
             if btn_kirim:
                 if nama_pengirim.strip() == "" or pesan_komentar.strip() == "":
                     st.warning("⚠️ Mohon lengkapi Nama dan Pesan Komentar sebelum mengirim!")
                 else:
-                    doc_comment = {
-                        "nama": nama_pengirim,
-                        "email": email_pengirim,
+                    comments_col.insert_one({
+                        "nama": nama_pengirim.strip(),
+                        "email": email_pengirim.strip(),
                         "rating": rating,
-                        "pesan": pesan_komentar,
+                        "pesan": pesan_komentar.strip(),
                         "waktu": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    }
-                    comments_col.insert_one(doc_comment)
-                    st.success("🎉 Terima kasih! Ulasan Anda telah berhasil tersimpan.")
+                    })
+                    st.success("🎉 Terima kasih! Ulasan Anda berhasil tersimpan.")
 
-        # Tampilkan Daftar Komentar Publik
-        list_komentar = list(comments_col.find({}, {"_id": 0}).sort("waktu", -1))
-
-        with top_metrics:
+            list_komentar = list(comments_col.find({}, {"_id": 0}).sort("waktu", -1))
             if list_komentar:
                 ratings_num = [max(1, str(item.get("rating", "")).count("⭐")) for item in list_komentar]
                 avg_rating = sum(ratings_num) / len(ratings_num)
-                five_star_count = sum(1 for r in ratings_num if r == 5)
-            else:
-                avg_rating = 0.0
-                five_star_count = 0
-
-            c_met1, c_met2, c_met3 = st.columns(3)
-            with c_met1:
-                st.metric("Total Ulasan Masuk", f"{len(list_komentar)}")
-            with c_met2:
-                st.metric("Rata-Rata Rating", f"{avg_rating:.1f} / 5.0 ⭐")
-            with c_met3:
-                st.metric("Ulasan Bintang 5", f"{five_star_count}")
-
-        with col_list:
-            st.subheader("📋 Ulasan Pengguna Terbaru")
-            if list_komentar:
-                with st.container(height=320, border=False):
+                st.caption(f"Total Ulasan: **{len(list_komentar)}** | Rata-Rata Rating: **{avg_rating:.1f} / 5.0 ⭐**")
+                with st.container(height=155, border=False):
                     for item in list_komentar:
                         safe_name = html.escape(str(item.get("nama", "Anonim")))
                         safe_rating = html.escape(str(item.get("rating", "")))
                         safe_time = html.escape(str(item.get("waktu", "")))
                         safe_msg = html.escape(str(item.get("pesan", ""))).replace("\n", "<br>")
-
                         st.markdown(
                             f"""
                             <div class="comment-card">
@@ -801,7 +1153,6 @@ elif selected_menu == menu_options[4]:
                             unsafe_allow_html=True,
                         )
             else:
-                st.info("Belum ada ulasan publik. Jadilah yang pertama memberikan komentar!")
-
-    else:
-        st.error("❌ Gagal terhubung ke MongoDB Atlas.")
+                st.info("Belum ada ulasan publik. Jadilah yang pertama memberikan ulasan!")
+        else:
+            st.warning("🟡 Mode Offline: Fitur ulasan MongoDB (`komentar`) tidak tersedia saat offline.")
